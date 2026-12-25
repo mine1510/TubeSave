@@ -1,4 +1,4 @@
-yt-dlp>=2026.8.19
+yt-dlp[default]>=2026.11.23
 imageio-ffmpeg>=0.5.1
 curl_cffi>=0.10,<0.16
 winotify>=1.1.0

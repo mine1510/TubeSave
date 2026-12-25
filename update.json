@@ -1,7 +1,7 @@
 {
-  "app": "1.4.3",
-  "extension": "1.4.3",
-  "notes": "Обход блокировки DNS YouTube через DNS-over-HTTPS.",
+  "app": "1.5.4",
+  "extension": "1.4.8",
+  "notes": "TubeSave 1.5.4: при This video is not available повтор использует встроенный веб-плеер YouTube вместо повторного visionOS. В журнал добавлен идентификатор видео. Сохранены обработка HTTP 503 и расширение 1.4.8.",
   "release_page": "https://github.com/mine1510/TubeSave/releases/latest",
   "app_zip": "https://github.com/mine1510/TubeSave/releases/latest/download/TubeSave-Windows.zip",
   "extension_zip": "https://github.com/mine1510/TubeSave/releases/latest/download/TubeSave-Extension.zip"

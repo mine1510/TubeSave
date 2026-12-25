@@ -1,6 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
+import shutil
 from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks.tcl_tk import tcltk_info
+
+# PyInstaller otherwise only warns and silently excludes the GUI module.
+if not tcltk_info.available or not tcltk_info.data_files:
+    raise RuntimeError(
+        'Tcl/Tk is unavailable to the build process. '
+        'Check tkinter and build with access to its Tcl/Tk libraries.'
+    )
 
 datas = []
 binaries = []
@@ -20,6 +29,13 @@ tmp_ret = collect_all('imageio_ffmpeg')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('yt_dlp')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('yt_dlp_ejs')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+# Include the challenge runtime in the single-file app for normal desktop use.
+node_runtime = shutil.which('node')
+if not node_runtime:
+    raise RuntimeError('Node.js is required to build YouTube challenge support.')
+binaries.append((node_runtime, 'runtimes'))
 tmp_ret = collect_all('curl_cffi')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pystray')

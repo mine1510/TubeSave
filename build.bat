@@ -27,6 +27,12 @@ xcopy /E /I /Y "browser-extension" "dist\browser-extension\" >nul
 
 echo Packing extension zip...
 if not exist "download" mkdir "download"
+copy /Y "dist\TubeSave.exe" "download\TubeSave.exe" >nul
+if errorlevel 1 (
+    echo Failed to update download\TubeSave.exe. Close TubeSave and build again.
+    pause
+    exit /b 1
+)
 if exist "download\TubeSave-Extension.zip" del /F /Q "download\TubeSave-Extension.zip"
 powershell -NoProfile -Command "Compress-Archive -Path 'browser-extension\*' -DestinationPath 'download\TubeSave-Extension.zip' -Force"
 

@@ -11,6 +11,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
 from http.cookiejar import Cookie
 from pathlib import Path
@@ -64,13 +66,24 @@ def _unlink_quiet(path: Path) -> None:
 
 
 class DownloadCleanup:
-    """Delete files created by the current download after the user cancels."""
+    """Delete files from an unsuccessful download and its isolated workspace."""
 
     def __init__(self, output_dir: Path) -> None:
         self.output_dir = output_dir
         output_dir.mkdir(parents=True, exist_ok=True)
         self._before = {path.resolve() for path in output_dir.iterdir() if path.is_file()}
         self._extra: set[Path] = set()
+        self._temp: tempfile.TemporaryDirectory | None = None
+
+    def temp_directory(self, parent: Path) -> Path:
+        if self._temp is None:
+            parent.mkdir(parents=True, exist_ok=True)
+            self._temp = tempfile.TemporaryDirectory(prefix="download-", dir=parent)
+        return Path(self._temp.name)
+
+    def close(self) -> None:
+        if self._temp is not None:
+            self._temp.cleanup()
 
     def track(self, raw: object) -> None:
         if not raw:
@@ -102,8 +115,12 @@ class DownloadCleanup:
                 if resolved not in self._before:
                     victims.add(path)
         for path in victims:
+            resolved = path.resolve()
+            # Hooks may mention existing output files or files outside this job.
+            if resolved in self._before or resolved.parent != self.output_dir.resolve():
+                continue
             _unlink_quiet(path)
-            _unlink_quiet(Path(str(path) + ".part"))
+        self.close()
 
 
 def _delete_partial_files(data: dict) -> None:
@@ -126,7 +143,8 @@ def _abort_if_cancelled(
         cleanup.track_hook(data)
     if not _is_cancelled(cancel_event):
         return
-    _delete_partial_files(data)
+    if cleanup is None:
+        _delete_partial_files(data)
     raise DownloadCancelled("Загрузка отменена")
 
 
@@ -183,15 +201,6 @@ SITE_LABELS = {
     "iwara": "Iwara",
     "pornhub": "PornHub",
 }
-
-SUPPORTED_SITES_HINT = (
-    "youtube.com / youtu.be / shorts\n"
-    "vkvideo.ru / vk.com / vk.ru (видео и клипы)\n"
-    "music.yandex.ru\n"
-    "rule34.xxx / rule34video.com\n"
-    "iwara.tv\n"
-    "pornhub.com / pornhub.org"
-)
 
 YANDEX_TRACK_RE = re.compile(
     r"music\.yandex\.(?:ru|com|by|kz|ua)/(?:album/(?P<album>\d+)/)?track/(?P<track>\d+)",
@@ -407,7 +416,7 @@ def apply_download_range(
     suffix = time_range_filename_suffix(start, end)
     if suffix:
         output_dir = Path(str(opts.get("outtmpl") or ".")).parent
-        opts["outtmpl"] = str(output_dir / f"%(title)s [%(id)s] {suffix}.%(ext)s")
+        opts["outtmpl"] = str(output_dir / f"%(title)s {suffix}.%(ext)s")
     return opts
 
 
@@ -557,13 +566,98 @@ def _force_ydl_direct_proxies(ydl: yt_dlp.YoutubeDL) -> None:
     ydl.__dict__["proxies"] = {"all": None, "no": "*"}
 
 
+def _original_youtube_formats(formats: list[dict]) -> list[dict]:
+    """Exclude dubbed tracks before codec/bitrate and transport preferences apply."""
+    audio = [f for f in formats if f.get("acodec") != "none"]
+
+    def original(f: dict) -> bool:
+        # YouTube's extractor marks original tracks with preference 10;
+        # the account's default (possibly translated) track only gets 5.
+        return f.get("language_preference") == 10 or bool(
+            re.search(r"\boriginal\b", f.get("format_note") or "", re.IGNORECASE)
+        )
+
+    originals = [f for f in audio if original(f)]
+    languages = {f["language"] for f in originals if f.get("language")}
+    if originals:
+        return [f for f in formats if f.get("acodec") == "none"
+                or original(f) or (f.get("language") in languages
+                                    and f.get("language_preference", 0) != -10)]
+
+    # Ordinary single-track videos often have no original-language marker.
+    # Do not guess a language for multi-track videos or accept an explicit dub.
+    audio_languages = {f["language"] for f in audio if f.get("language")}
+    dubbed = re.compile(r"\b(?:dubbed|dubbing|dub|descriptive)\b", re.IGNORECASE)
+    if len(audio_languages) > 1 or any(
+        dubbed.search(f.get("format_note") or "") for f in audio
+    ):
+        raise yt_dlp.utils.DownloadError(
+            "Не удалось определить оригинальную аудиодорожку YouTube. "
+            "Загрузка остановлена, чтобы не сохранить видео с переводом."
+        )
+    return formats
+
+
+def _original_audio_selector(ydl: yt_dlp.YoutubeDL):
+    selector = ydl.format_selector or ydl.build_format_selector("bv*+ba/b")
+
+    def select(context: dict):
+        formats = _original_youtube_formats(context["formats"])
+        # Recalculate flags after filtering so merged-format fallbacks cannot
+        # restore a translated track or treat silent video as complete media.
+        yield from selector({
+            **context,
+            "formats": formats,
+            "has_merged_format": any(
+                "none" not in (f.get("acodec"), f.get("vcodec")) for f in formats
+            ),
+            "incomplete_formats": (
+                all(f.get("vcodec") == "none" for f in formats)
+                or all(f.get("acodec") == "none" for f in formats)
+            ),
+        })
+
+    return select
+
+
 @contextlib.contextmanager
 def _youtube_dl(opts: dict) -> Iterator[yt_dlp.YoutubeDL]:
+    from download_diagnostics import record_network_attempt
+    record_network_attempt(opts)
     _apply_direct_network(opts)
+    session_opts = dict(opts)
+    original_audio = session_opts.pop("_tubesave_original_audio", False)
     with _without_process_proxy_env():
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        with yt_dlp.YoutubeDL(session_opts) as ydl:
             _force_ydl_direct_proxies(ydl)
+            if original_audio:
+                ydl.format_selector = _original_audio_selector(ydl)
             yield ydl
+
+
+def _is_connection_error(message: str) -> bool:
+    """Connection failures that warrant a different transport, not account cookies."""
+    lower = (message or "").lower()
+    return bool(re.search(r"curl: \((?:16|18|28|35|52|55|56|92)\)", lower)) or any(
+        text in lower for text in (
+            "connection closed abruptly", "connection reset", "connection aborted",
+            "remote end closed connection", "remote disconnected", "incomplete read",
+            "incompleteread", "read timed out", "handshake operation timed out",
+        )
+    )
+
+
+def _native_youtube_network_opts(opts: dict) -> dict:
+    """Use normal HTTP/1.1 TLS requests with bounded CDN range downloads."""
+    result = dict(opts)
+    result.pop("impersonate", None)
+    result["http_chunk_size"] = 1024 * 1024
+    return result
+
+
+def _is_youtube_server_error(message: str) -> bool:
+    """Transient HTTP server failures, distinct from authentication failures."""
+    return bool(re.search(r"\bhttp(?:\s*error)?\s*:?\s*(?:500|502|503|504)\b", message or "", re.I))
 
 
 def _is_proxy_error(message: str) -> bool:
@@ -670,13 +764,7 @@ def _find_sidecar_thumbnail(video_path: Path) -> Path | None:
         candidate = Path(str(stem) + ext)
         if candidate.exists():
             return candidate
-    parent = video_path.parent
-    matches = sorted(parent.glob("*.jpg")) + sorted(parent.glob("*.png"))
-    prefix = video_path.name.split(" [")[0]
-    for match in matches:
-        if match.stem.startswith(prefix) or prefix.startswith(match.stem[:20]):
-            return match
-    return matches[0] if matches else None
+    return None
 
 
 def _info_text(info: dict, *keys: str) -> str:
@@ -811,8 +899,10 @@ def _run_ffmpeg_replace(
     _check_cancel(cancel_event)
     proc = subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     while True:
         try:
@@ -828,11 +918,132 @@ def _run_ffmpeg_replace(
                 temp_out.unlink(missing_ok=True)
                 raise DownloadCancelled("Загрузка отменена") from None
     if proc.returncode == 0 and temp_out.exists() and temp_out.stat().st_size > 0:
-        dest.unlink(missing_ok=True)
-        temp_out.rename(dest)
+        temp_out.replace(dest)
         return True
     temp_out.unlink(missing_ok=True)
     return False
+
+
+def _premiere_probe(path: Path, cancel_event: Event | None = None) -> dict[str, str]:
+    """Read the actual streams using bundled FFmpeg; ffprobe isn't bundled."""
+    _check_cancel(cancel_event)
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(
+            [get_ffmpeg_location(), "-hide_banner", "-i", str(path)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        deadline = time.monotonic() + 30
+        try:
+            while proc.poll() is None:
+                _check_cancel(cancel_event)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Истекло время проверки кодеков скачанного файла.")
+                time.sleep(0.1)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        _check_cancel(cancel_event)
+        log.seek(0)
+        text = log.read().decode("utf-8", errors="replace")
+    # FFmpeg exits with 1 when no output is specified. Parse only input streams.
+    video = re.search(r"Stream #\d+:\d+[^\n]*Video: ([^\n]+)", text)
+    if video is None:
+        raise RuntimeError("Не удалось определить видеокодек скачанного файла.")
+    audio = re.search(r"Stream #\d+:\d+[^\n]*Audio: (\w+)", text)
+    details = video.group(1)
+    pixel = re.search(r",\s*((?:yuv|yuva|gbr|rgb|bgr|gray)\w+)", details)
+    color = re.search(r"\b([a-z0-9-]+)/([a-z0-9-]+)/([a-z0-9-]+)\b", details)
+    return {
+        "video": details.split()[0].rstrip(","),
+        "audio": audio.group(1) if audio else "",
+        "pixel": pixel.group(1) if pixel else "",
+        "details": details,
+        "colorspace": color.group(1) if color else "",
+        "color_primaries": color.group(2) if color else "",
+        "color_trc": color.group(3) if color else "",
+    }
+
+
+def ensure_premiere_compatible(
+    path: Path,
+    cancel_event: Event | None = None,
+    status_callback: StatusCallback | None = None,
+) -> Path:
+    """Replace incompatible media only after validating its converted output.
+
+    Never downscale, force a frame rate, or tone-map HDR to SDR.
+    """
+    def report(message: str) -> None:
+        _check_cancel(cancel_event)
+        if status_callback is not None:
+            status_callback(message)
+
+    report("Проверка совместимости с Premiere Pro…")
+    streams = _premiere_probe(path, cancel_event)
+    copy_video = streams["video"] == "h264" and streams["pixel"] == "yuv420p"
+    copy_audio = streams["audio"] in {"", "aac"}
+    if copy_video and copy_audio and path.suffix.lower() == ".mp4":
+        return path
+
+    # Preserve high bit depth, chroma and HDR rather than reducing them to 8 bit.
+    high_depth = bool(re.search(r"(?:9|10|12|14|16)(?:le|be)$", streams["pixel"]))
+    hdr = any(tag in streams["details"] for tag in ("smpte2084", "arib-std-b67", "bt2020"))
+    prores = high_depth or hdr or streams["pixel"] not in {"yuv420p", "yuvj420p"}
+    suffix = ".mov" if prores else ".mp4"
+    final_path = path.with_suffix(suffix)
+    if final_path != path and final_path.exists():
+        raise RuntimeError(f"Итоговый файл уже существует: {final_path}. Исходник сохранён: {path}")
+    # Encode and validate separately; publish under the original title only on success.
+    fd, raw = tempfile.mkstemp(prefix=path.stem[:100] + ".premiere-", suffix=suffix, dir=path.parent)
+    os.close(fd)
+    dest = Path(raw)
+    temp_out = dest.with_name(dest.stem + ".encoding" + suffix)
+    cmd = [get_ffmpeg_location(), "-y", "-nostdin", "-hide_banner", "-i", str(path),
+           "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-fps_mode", "passthrough"]
+    if prores:
+        report("Подготовка для Premiere Pro: ProRes (10 бит / HDR)…")
+        full_chroma = any(tag in streams["pixel"] for tag in ("444", "gbr", "rgb", "bgr"))
+        cmd += ["-c:v", "prores_ks", "-profile:v", "5" if full_chroma else "3",
+                "-pix_fmt", "yuv444p10le" if full_chroma else "yuv422p10le",
+                "-c:a", "pcm_s24le"]
+    else:
+        report("Подготовка для Premiere Pro: H.264 + AAC…")
+        if copy_video:
+            cmd += ["-c:v", "copy"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "slow", "-crf", "14", "-pix_fmt", "yuv420p"]
+        cmd += ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "320k"]
+    for key in ("colorspace", "color_primaries", "color_trc"):
+        if streams[key] and streams[key] != "unknown":
+            cmd += ["-" + key, streams[key]]
+    cmd += ["-movflags", "+faststart+write_colr", str(temp_out)]
+    try:
+        if not _run_ffmpeg_replace(cmd, dest, temp_out, cancel_event):
+            raise RuntimeError(f"Не удалось подготовить видео для Premiere Pro. Исходник сохранён: {path}")
+        _check_cancel(cancel_event)
+        result = _premiere_probe(dest, cancel_event)
+        expected = "prores" if prores else "h264"
+        if result["video"] != expected or result["audio"] not in {"", "aac", "pcm_s24le"}:
+            raise RuntimeError(f"Проверка файла для Premiere Pro не пройдена. Исходник сохранён: {path}")
+        _check_cancel(cancel_event)
+        if final_path == path:
+            dest.replace(path)
+        else:
+            # Windows rename refuses to overwrite a file created in the meantime.
+            dest.rename(final_path)
+            try:
+                path.unlink()
+            except OSError:
+                _unlink_quiet(final_path)
+                raise
+        return final_path
+    except BaseException:
+        _unlink_quiet(dest)
+        raise
+    finally:
+        _unlink_quiet(temp_out)
 
 
 def _ffmpeg_embed_cmd(
@@ -936,8 +1147,9 @@ def transcode_to_mp3(
 
 
 def _cleanup_sidecar_images(video_path: Path, thumb: Path | None) -> None:
-    for leftover in video_path.parent.glob(video_path.stem + ".*"):
-        if leftover.suffix.lower() in _IMAGE_SUFFIXES:
+    # YouTube titles contain [id]; glob would interpret those as a character class.
+    for leftover in video_path.parent.iterdir():
+        if leftover.stem == video_path.stem and leftover.suffix.lower() in _IMAGE_SUFFIXES:
             leftover.unlink(missing_ok=True)
     if thumb is not None and thumb.exists() and thumb.suffix.lower() in _IMAGE_SUFFIXES:
         if thumb.parent == video_path.parent:
@@ -1053,6 +1265,12 @@ def fallback_format_selector(
     url: str | None = None,
 ) -> str:
     """Looser selector that still merges best video+audio (not 360p muxed MP4)."""
+    if detect_site(url or "") == "youtube":
+        # HLS can advertise a valid playlist whose fragments are unavailable.
+        # Switch transport on retry instead of selecting the same broken HLS stream.
+        if audio_only:
+            return "ba[protocol=https]/ba/b"
+        return "bv*[protocol=https]+ba[protocol=https]/bv*+ba/b"
     if audio_only:
         return "ba/b"
     return "bv*+ba/b"
@@ -1080,10 +1298,15 @@ def _ydl_js_runtimes() -> dict:
     except Exception:
         return {}
     runtimes: dict = {}
-    if "node" in known and shutil.which("node"):
-        runtimes["node"] = {}
-    if "deno" in known and shutil.which("deno"):
-        runtimes["deno"] = {}
+    # Prefer the bundled runtime; GUI launches need not inherit a developer PATH.
+    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    for name in ("node", "deno"):
+        if name not in known:
+            continue
+        bundled = bundle_root / "runtimes" / f"{name}.exe"
+        executable = str(bundled) if bundled.is_file() else shutil.which(name)
+        if executable:
+            runtimes[name] = {"path": executable}
     return runtimes
 
 
@@ -1240,15 +1463,19 @@ def _cookies_payload_to_jar(raw: str):
                 )
             return jar
     if "\t" in text or text.startswith("# Netscape"):
-        dest = _youtube_cookie_file()
         body = text if text.lstrip().startswith("#") else "# Netscape HTTP Cookie File\n" + text
+        fd, raw_path = tempfile.mkstemp(prefix="youtube-import-", suffix=".txt")
+        dest = Path(raw_path)
         try:
+            os.close(fd)
             dest.write_text(body, encoding="utf-8")
             loaded = YoutubeDLCookieJar(str(dest))
             loaded.load(ignore_discard=True, ignore_expires=True)
             return loaded
         except Exception:
             pass
+        finally:
+            _unlink_quiet(dest)
     for part in text.split(";"):
         piece = part.strip()
         if "=" not in piece:
@@ -1330,6 +1557,7 @@ def _extract_youtube_cookies_from_browsers(
     logger = _QuietCookieLogger()
     if report is not None:
         report("Чтение cookies браузера…")
+    guest_jar = None
     for browser, profile, _label in _browser_cookie_specs():
         if not _browser_profile_exists(browser, profile):
             continue
@@ -1337,19 +1565,30 @@ def _extract_youtube_cookies_from_browsers(
             jar = extract_cookies_from_browser(browser, profile, logger)
         except Exception:
             continue
-        names = {cookie.name for cookie in jar if cookie.value}
+        names = {
+            cookie.name for cookie in jar
+            if cookie.value and not cookie.is_expired()
+            and (cookie.domain.lstrip(".") == "youtube.com"
+                 or cookie.domain.lstrip(".").endswith(".youtube.com"))
+        }
         if not (names & _YOUTUBE_SESSION_NAMES):
             continue
-        if _save_cookie_jar(jar, dest):
+        if names & {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"} and _save_cookie_jar(jar, dest):
             return True
+        if guest_jar is None:
+            guest_jar = jar
+    if _cookie_file_has_youtube_auth(dest):
+        return True
+    if guest_jar is not None and _save_cookie_jar(guest_jar, dest):
+        return True
     return _cookie_file_has_youtube_session(dest)
 
 
-def _import_youtube_cookie_payload(raw: str) -> bool:
+def _import_youtube_cookie_payload(raw: str, dest: Path | None = None) -> bool:
     if not _looks_like_youtube_cookies(raw):
         return False
     jar = _cookies_payload_to_jar(raw)
-    return _save_cookie_jar(jar, _youtube_cookie_file())
+    return _save_cookie_jar(jar, dest or _youtube_cookie_file())
 
 
 def _ensure_youtube_cookiefile(
@@ -1359,18 +1598,38 @@ def _ensure_youtube_cookiefile(
     refresh_from_browser: bool = False,
 ) -> Path | None:
     dest = _youtube_cookie_file()
-    imported = _import_youtube_cookie_payload(cookies)
-    if imported and _cookie_file_has_youtube_session(dest):
+    incoming = dest.with_name("youtube-browser-cookies.txt")
+    # A stale payload retained by the GUI must not destroy the saved session.
+    imported = _import_youtube_cookie_payload(cookies, incoming)
+    if imported and _cookie_file_has_youtube_auth(incoming):
         if report is not None:
             report("Сессия YouTube из браузера…")
-        return dest
+        return incoming
     if not refresh_from_browser and _cookie_file_has_youtube_session(dest):
         return dest
     if _extract_youtube_cookies_from_browsers(report, force=refresh_from_browser) and _cookie_file_has_youtube_session(dest):
         return dest
     if dest.is_file() and dest.stat().st_size > 0:
         return dest
+    if imported and _cookie_file_has_youtube_session(incoming):
+        return incoming
     return None
+
+
+def _youtube_saved_session_alternative(current: Path | None) -> Path | None:
+    saved = _youtube_cookie_file()
+    if current is not None and current.resolve() != saved.resolve() and _cookie_file_has_youtube_auth(saved):
+        return saved
+    return None
+
+
+def _remember_youtube_session(current: Path | None) -> None:
+    if current is None or not _cookie_file_has_youtube_auth(current):
+        return
+    saved = _youtube_cookie_file()
+    if current.resolve() != saved.resolve():
+        with contextlib.suppress(OSError):
+            shutil.copy2(current, saved)
 
 
 def _apply_youtube_cookies(opts: dict, cookie_file: Path | None) -> dict:
@@ -1397,6 +1656,14 @@ def _reraise_youtube_error(exc: Exception) -> None:
         raise _proxy_error() from None
     if _is_dns_error(message):
         raise _dns_error() from None
+    if _is_youtube_age_check(message):
+        raise RuntimeError(
+            "YouTube ограничивает это видео по возрасту.\n\n"
+            "Откройте ролик в браузере под аккаунтом, которому разрешён просмотр, "
+            "и нажмите TubeSave на странице видео, чтобы передать актуальную сессию.\n"
+            "Если YouTube требует подтверждения возраста, сначала завершите его в браузере. "
+            "Если сессия устарела, войдите заново и повторите загрузку через расширение."
+        ) from None
     if _is_youtube_bot_check(message):
         raise _youtube_bot_error() from None
     raise exc
@@ -1431,7 +1698,7 @@ def build_ydl_opts(
 
     opts: dict = {
         **_ydl_storage_opts(),
-        "outtmpl": str(output_dir / "%(title)s [%(id)s].%(ext)s"),
+        "outtmpl": str(output_dir / "%(title)s.%(ext)s"),
         "ffmpeg_location": get_ffmpeg_location(),
         "writethumbnail": True,
         "writeinfojson": False,
@@ -1456,6 +1723,24 @@ def build_ydl_opts(
             },
         ],
     }
+
+    if cleanup is not None:
+        paths = dict(opts.get("paths") or {})
+        paths["temp"] = str(cleanup.temp_directory(Path(paths["temp"])))
+        opts["paths"] = paths
+
+    if site == "youtube" and not audio_only:
+        # Editing files have no attached cover stream, so no sidecar is needed.
+        opts["writethumbnail"] = False
+        opts["postprocessors"] = []
+
+    if site == "youtube":
+        opts["_tubesave_original_audio"] = True
+        # Never silently produce an incomplete clip by skipping missing fragments.
+        opts["skip_unavailable_fragments"] = False
+        # Reach the alternate transport promptly on ISP/CDN resets.
+        opts["retries"] = 3
+        opts["fragment_retries"] = 3
 
     want_mp3 = audio_only and normalize_audio_format(audio_format) == "mp3"
     if audio_only:
@@ -1535,11 +1820,12 @@ def fetch_video_info(
     cancel_event: Event | None = None,
     cookies: str = "",
 ) -> dict:
+    cookie_file = None
     url = url.strip()
     site = detect_site(url)
     if site is None:
         raise ValueError(
-            "Неподдерживаемая ссылка. Доступны:\n" + SUPPORTED_SITES_HINT
+            "Неподдерживаемая ссылка."
         )
     _check_cancel(cancel_event)
     opts = {
@@ -1570,20 +1856,39 @@ def fetch_video_info(
     except Exception as exc:
         message = str(exc)
         if site == "youtube" and _youtube_needs_client_fallback(message):
+            # Use the selected/cached account before consulting other profiles.
             cookie_file = _ensure_youtube_cookiefile(cookies)
             retry_opts = dict(opts)
+            if _is_connection_error(message) or _is_youtube_server_error(message):
+                retry_opts = _native_youtube_network_opts(retry_opts)
             if _youtube_needs_cookies(message) and cookie_file is not None:
                 _apply_youtube_cookies(retry_opts, cookie_file)
                 retry_opts = _with_youtube_authed_clients(retry_opts)
             else:
                 retry_opts = _strip_youtube_cookies(retry_opts)
-                retry_opts = _with_youtube_preferred_clients(retry_opts)
+                retry_opts = (_with_youtube_fallback_clients(retry_opts, authed=False)
+                              if _is_youtube_client_unavailable(message)
+                              else _with_youtube_preferred_clients(retry_opts))
             try:
                 with _youtube_dl(retry_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
             except Exception as retry_exc:
+                if _is_youtube_age_check(message) or _is_youtube_age_check(str(retry_exc)):
+                    alternative = _youtube_saved_session_alternative(cookie_file)
+                    if alternative is None:
+                        _reraise_youtube_error(retry_exc)
+                    cookie_file = alternative
+                    retry_opts = _with_youtube_authed_clients(_apply_youtube_cookies(dict(retry_opts), alternative))
+                    try:
+                        with _youtube_dl(retry_opts) as ydl:
+                            info = ydl.extract_info(url, download=False)
+                    except Exception as saved_exc:
+                        _reraise_youtube_error(saved_exc)
+                    _remember_youtube_session(cookie_file)
+                    _check_cancel(cancel_event)
+                    return info
                 # Last resort: cookieless jsless clients for public videos.
-                last_opts = _with_youtube_preferred_clients(_strip_youtube_cookies(dict(opts)))
+                last_opts = _with_youtube_preferred_clients(_strip_youtube_cookies(dict(retry_opts)))
                 try:
                     with _youtube_dl(last_opts) as ydl:
                         info = ydl.extract_info(url, download=False)
@@ -1611,6 +1916,7 @@ def fetch_video_info(
     _check_cancel(cancel_event)
     if info is None:
         raise RuntimeError("Не удалось получить информацию о видео.")
+    _remember_youtube_session(cookie_file)
     return info
 
 
@@ -1688,9 +1994,15 @@ def _try_download(
     except DownloadCancelled:
         raise
     except Exception as exc:
-        if _is_proxy_error(str(exc)) and opts.get("impersonate") is not None:
+        if (_is_proxy_error(str(exc)) or (
+            is_youtube_url(url) and _is_connection_error(str(exc))
+        )) and opts.get("impersonate") is not None:
             retry_opts = dict(opts)
             retry_opts.pop("impersonate", None)
+            if is_youtube_url(url):
+                retry_opts = _native_youtube_network_opts(retry_opts)
+                if report is not None:
+                    report("Соединение прервано. Повтор через HTTP/1.1…")
             try:
                 with _youtube_dl(retry_opts) as ydl:
                     info = _unwrap_info(ydl.extract_info(url, download=True))
@@ -2295,7 +2607,7 @@ def download_yandex_music(
         )
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    filename = _safe_filename(f"{display} [{track_id}]") + f".{ext}"
+    filename = _safe_filename(display) + f".{ext}"
     dest = output_dir / filename
     cleanup = DownloadCleanup(output_dir)
     cleanup.track(dest)
@@ -2337,19 +2649,32 @@ def download_yandex_music(
             info=_yandex_info_from_track(track, url, artist=artist, title=title),
         )
         return dest
-    except DownloadCancelled:
+    except Exception:
         cleanup.purge()
         raise
 
 
+def _is_youtube_age_check(message: str) -> bool:
+    lower = (message or "").lower().replace("’", "'")
+    return any(needle in lower for needle in (
+        "confirm your age", "verify your age", "age-restricted", "age restricted",
+        "age-restriction", "age restriction", "age verification", "age-verification",
+        "inappropriate for some users",
+    ))
+
+
 def _is_youtube_bot_check(message: str) -> bool:
     lower = (message or "").lower().replace("’", "'")
-    return "sign in to confirm" in lower or "not a bot" in lower
+    return not _is_youtube_age_check(lower) and (
+        "sign in to confirm" in lower or "not a bot" in lower
+    )
 
 
 def _youtube_needs_client_fallback(message: str) -> bool:
     lower = (message or "").lower().replace("’", "'")
-    return _is_youtube_bot_check(lower) or any(
+    return _youtube_needs_cookies(lower) or _is_connection_error(lower) or _is_youtube_server_error(lower) or bool(
+        re.search(r"fragment \d+ not found", lower)
+    ) or any(
         needle in lower
         for needle in (
             "403",
@@ -2357,6 +2682,8 @@ def _youtube_needs_client_fallback(message: str) -> bool:
             "not available",
             "requested format is not available",
             "page needs to be reloaded",
+            "the downloaded file is empty",
+            "fragment not found",
             "private video",
             "login required",
             "please sign in",
@@ -2394,12 +2721,15 @@ def _youtube_extractor_clients(attr: str, fallback: list[str]) -> list[str]:
 
 
 def _with_youtube_preferred_clients(opts: dict) -> dict:
-    # Jsless clients (android_vr / visionos) expose original 1080x1920 Shorts.
-    # tv/ios/android currently collapse to muxed 360p (format 18). Skip web:
-    # without a JS runtime those clients fail with "format is not available".
+    # Use current full defaults when challenges can be solved. JS-less clients
+    # alone reject some public videos even though TV clients expose full DASH.
+    has_runtime = bool(opts.get("js_runtimes"))
     return _apply_youtube_player_clients(
         opts,
-        _youtube_extractor_clients("_DEFAULT_JSLESS_CLIENTS", ["android_vr"]),
+        _youtube_extractor_clients(
+            "_DEFAULT_CLIENTS" if has_runtime else "_DEFAULT_JSLESS_CLIENTS",
+            ["tv_samsung", "visionos"] if has_runtime else ["visionos"],
+        ),
     )
 
 
@@ -2419,12 +2749,22 @@ def _with_youtube_fallback_clients(opts: dict, *, authed: bool) -> dict:
     fallback.pop("impersonate", None)
     if authed:
         return _with_youtube_authed_clients(fallback)
-    return _with_youtube_preferred_clients(fallback)
+    # A public video can be rejected by visionOS while the embedded web player
+    # still exposes its original streams. Do not just repeat the same client.
+    current = ((opts.get("extractor_args") or {}).get("youtube") or {}).get("player_client") or []
+    if "web_embedded" in current:
+        return _with_youtube_preferred_clients(fallback)
+    return _apply_youtube_player_clients(fallback, ["web_embedded"])
+
+
+def _is_youtube_client_unavailable(message: str) -> bool:
+    lower = (message or "").lower()
+    return "this video is not available" in lower or "video unavailable" in lower
 
 
 def _youtube_needs_cookies(message: str) -> bool:
     lower = (message or "").lower().replace("’", "'")
-    return _is_youtube_bot_check(lower) or any(
+    return _is_youtube_age_check(lower) or _is_youtube_bot_check(lower) or any(
         needle in lower
         for needle in (
             "please sign in",
@@ -2456,26 +2796,31 @@ def download_video(
     site = detect_site(url)
     if site is None:
         raise ValueError(
-            "Неподдерживаемая ссылка. Доступны:\n" + SUPPORTED_SITES_HINT
+            "Неподдерживаемая ссылка."
         )
     audio_format = normalize_audio_format(audio_format)
     start_time, end_time = normalize_time_range(start_time, end_time)
     # Yandex Music tracks are audio — always extract M4A/MP3.
     if site == "yandexmusic":
-        path = download_yandex_music(
-            url,
-            output_dir,
-            progress_hook,
-            status_callback,
-            cookies=cookies,
-            cancel_event=cancel_event,
-            audio_format=audio_format,
-        )
-        if start_time is not None or end_time is not None:
-            if status_callback is not None:
-                status_callback("Обрезка по времени…")
-            return trim_existing_file(path, start_time, end_time, cancel_event)
-        return path
+        cleanup = DownloadCleanup(output_dir)
+        try:
+            path = download_yandex_music(
+                url,
+                output_dir,
+                progress_hook,
+                status_callback,
+                cookies=cookies,
+                cancel_event=cancel_event,
+                audio_format=audio_format,
+            )
+            if start_time is not None or end_time is not None:
+                if status_callback is not None:
+                    status_callback("Обрезка по времени…")
+                return trim_existing_file(path, start_time, end_time, cancel_event)
+            return path
+        except Exception:
+            cleanup.purge()
+            raise
 
     def report(message: str) -> None:
         _check_cancel(cancel_event)
@@ -2502,6 +2847,7 @@ def download_video(
         )
         youtube_cookie_file = None
         youtube_used_cookies = False
+        youtube_requires_auth = False
         if site == "youtube":
             # Persist cookies from the extension, but start cookieless so DASH clients work.
             youtube_cookie_file = _ensure_youtube_cookiefile(cookies, report)
@@ -2533,20 +2879,23 @@ def download_video(
                 message = str(exc)
                 # Retry only for transient CDN / player-client blocks.
                 if site == "youtube":
+                    youtube_requires_auth = youtube_requires_auth or _youtube_needs_cookies(message)
                     if not _youtube_needs_client_fallback(message):
                         _reraise_youtube_error(exc)
                     if (
                         _youtube_needs_cookies(message)
-                        and youtube_cookie_file is not None
                         and not youtube_used_cookies
                     ):
                         report("Нужна сессия YouTube…")
-                        refreshed = _ensure_youtube_cookiefile(
-                            cookies, report, refresh_from_browser=True
-                        )
-                        if refreshed is not None:
-                            youtube_cookie_file = refreshed
-                        _apply_youtube_cookies(opts, youtube_cookie_file)
+                        if youtube_cookie_file is None or not _cookie_file_has_youtube_auth(youtube_cookie_file):
+                            refreshed = _ensure_youtube_cookiefile(
+                                cookies, report, refresh_from_browser=True
+                            )
+                            if refreshed is not None:
+                                youtube_cookie_file = refreshed
+                        if youtube_cookie_file is None:
+                            _reraise_youtube_error(exc)
+                        opts = _apply_youtube_cookies(dict(opts), youtube_cookie_file)
                         opts = _with_youtube_authed_clients(opts)
                         youtube_used_cookies = True
                         try:
@@ -2564,6 +2913,23 @@ def download_video(
                         except yt_dlp.utils.DownloadError as retry_exc:
                             last_error = retry_exc
                             message = str(retry_exc)
+                            if _is_youtube_age_check(message):
+                                alternative = _youtube_saved_session_alternative(youtube_cookie_file)
+                                if alternative is None:
+                                    _reraise_youtube_error(retry_exc)
+                                report("Проверка сохранённой сессии YouTube…")
+                                youtube_cookie_file = alternative
+                                opts = _with_youtube_authed_clients(_apply_youtube_cookies(dict(opts), alternative))
+                                try:
+                                    filepath, info = _try_download(
+                                        url, opts, report, audio_only=audio_only,
+                                        audio_format=audio_format, cancel_event=cancel_event,
+                                    )
+                                    break
+                                except DownloadCancelled:
+                                    raise
+                                except yt_dlp.utils.DownloadError as saved_exc:
+                                    _reraise_youtube_error(saved_exc)
                     # Player-client blocks need a different client, not more retries.
                     break
                 if "403" not in message and "Forbidden" not in message:
@@ -2571,14 +2937,22 @@ def download_video(
                 # Keep retrying 403 a few times before the client fallback.
 
         if filepath is None:
-            report("Обход блокировки…")
+            report("Повтор через другой поток…")
             # Public videos: cookieless DASH client + loose format. Cookies often break formats.
             fallback = _with_youtube_preferred_clients(_strip_youtube_cookies(dict(opts)))
+            if site == "youtube" and last_error is not None and _is_youtube_client_unavailable(str(last_error)):
+                fallback = _with_youtube_fallback_clients(fallback, authed=False)
             fallback.pop("impersonate", None)
+            if site == "youtube":
+                fallback = _native_youtube_network_opts(fallback)
             fallback["format"] = fallback_format_selector(
                 audio_only=audio_only, quality=quality, url=url
             )
-            if site == "youtube" and youtube_used_cookies:
+            if site == "youtube" and youtube_requires_auth and youtube_cookie_file is not None:
+                # Format/CDN retries for restricted content must retain the account.
+                _apply_youtube_cookies(fallback, youtube_cookie_file)
+                fallback = _with_youtube_authed_clients(fallback)
+            elif site == "youtube" and youtube_used_cookies:
                 # Already tried with cookies; stay cookieless.
                 pass
             elif site == "youtube" and last_error is not None and _youtube_needs_cookies(str(last_error)):
@@ -2599,6 +2973,9 @@ def download_video(
             except Exception as exc:
                 if _is_cancelled(cancel_event):
                     raise DownloadCancelled("Загрузка отменена") from None
+                if site == "youtube" and youtube_requires_auth:
+                    # Report the current failure, not an earlier anonymous age error.
+                    _reraise_youtube_error(exc)
                 if site == "youtube" and fallback.get("cookiefile"):
                     # One more try without cookies for public clips.
                     report("Повтор без cookies…")
@@ -2617,10 +2994,10 @@ def download_video(
                         )
                     except DownloadCancelled:
                         raise
-                    except Exception:
-                        _reraise_youtube_error(last_error or exc)
+                    except Exception as bare_exc:
+                        _reraise_youtube_error(bare_exc)
                 elif site == "youtube":
-                    _reraise_youtube_error(last_error or exc)
+                    _reraise_youtube_error(exc)
                 else:
                     assert last_error is not None
                     raise last_error from None
@@ -2648,6 +3025,13 @@ def download_video(
                 filepath = mp4_path
 
         cleanup.track(filepath)
+        if site == "youtube" and youtube_used_cookies:
+            _remember_youtube_session(youtube_cookie_file)
+        if site == "youtube" and not audio_only:
+            # Do not attach a second MJPEG video stream (cover) to editing files.
+            result = ensure_premiere_compatible(filepath, cancel_event, report)
+            _cleanup_sidecar_images(filepath, None)
+            return result
         # Cover + tags (description, author URL) for audio; cover for video.
         if filepath.suffix.lower() in {".mp4", ".m4a", ".mkv", ".webm", ".mp3", ".aac"}:
             if audio_only:
@@ -2659,6 +3043,8 @@ def download_video(
                 report("Встраивание превью…")
                 filepath = embed_thumbnail(filepath, cancel_event=cancel_event)
         return filepath
-    except DownloadCancelled:
+    except Exception:
         cleanup.purge()
         raise
+    finally:
+        cleanup.close()

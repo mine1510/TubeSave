@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == "__main__" and "--download-worker" in sys.argv:
+    from download_worker import worker_main
+    worker_main()
+    raise SystemExit(0)
+
 import boot_clean
 
 if boot_clean.ensure_fresh_extract():
     raise SystemExit(0)
 
+# Initialize asyncio before curl_cffi/yt-dlp's optional dependency imports.
+# Their lazy imports can otherwise re-enter asyncio in a frozen application.
+import asyncio
 import contextlib
 import io
 import json
@@ -22,9 +32,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from downloader import (
-    SUPPORTED_SITES_HINT,
     DownloadCancelled,
-    download_video,
     extract_media_urls,
     fetch_video_info,
     is_supported_url,
@@ -36,6 +44,7 @@ from downloader import (
     time_range_label,
     timestamp_from_url,
 )
+from converter import ConversionCancelled, convert_to_mp4
 from bridge import (
     BRIDGE_PORT,
     acquire_instance_lock,
@@ -58,6 +67,8 @@ from updater import (
     install_extension_update,
 )
 from version import APP_VERSION, EXTENSION_VERSION
+from download_diagnostics import LastDownloadLog
+from download_worker import DownloadWorkerError, run_download
 
 
 def resolve_app_asset(*parts: str) -> Path | None:
@@ -240,7 +251,7 @@ class QueueJob:
     start_time: float | None = None
     end_time: float | None = None
     title: str = ""
-    status: str = "pending"  # pending | running | done | error | cancelled
+    status: str = "pending"  # pending | running | cancelling | done | error | cancelled
     message: str = ""
     kind: str = "MP4"
 
@@ -267,6 +278,7 @@ class QueueJob:
         return {
             "pending": "В очереди",
             "running": "Скачивается",
+            "cancelling": "Отменяется…",
             "done": "Готово",
             "error": "Ошибка",
             "cancelled": "Отменено",
@@ -597,6 +609,8 @@ class YouTubeDownloaderApp(tk.Tk):
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
         self._is_busy = False
         self._cancel_event = threading.Event()
+        self._conversion_cancel = threading.Event()
+        self._converting = False
         self._quiet_download = False
         self._last_external: tuple[str, float] | None = None
         self._started_at: float | None = None
@@ -695,7 +709,7 @@ class YouTubeDownloaderApp(tk.Tk):
         height = min(height, max(560, screen_h - 100))
         x = max(0, (screen_w - width) // 2)
         y = max(0, (screen_h - height) // 3)
-        self.minsize(880, 760)
+        self.minsize(880, 600)
         self.geometry(f"{width}x{height}+{x}+{y}")
 
     def _register_pill(self, button: PillButton, parent_key: str = "bg") -> PillButton:
@@ -707,8 +721,96 @@ class YouTubeDownloaderApp(tk.Tk):
         root.pack(fill="both", expand=True, padx=24, pady=20)
         self._bg_frames.append(root)
 
+        header = tk.Frame(root, bg=COLORS["bg"])
+        header.pack(fill="x")
+        self._bg_frames.append(header)
+
+        brand_row = tk.Frame(header, bg=COLORS["bg"])
+        brand_row.pack(side="left", anchor="w")
+        self._bg_frames.append(brand_row)
+
+        logo_path = resolve_app_asset("assets", "tubesave-32.png")
+        if logo_path is not None:
+            self._brand_logo = tk.PhotoImage(file=str(logo_path))
+            logo = tk.Label(brand_row, image=self._brand_logo, bg=COLORS["bg"], bd=0)
+            logo.pack(side="left", padx=(0, 10))
+            self._bg_image_labels.append(logo)
+
+        brand = tk.Label(
+            brand_row,
+            text=f"TubeSave  v{APP_VERSION}",
+            font=FONTS["brand"],
+            fg=COLORS["text"],
+            bg=COLORS["bg"],
+        )
+        brand.pack(side="left", anchor="w")
+        self._bg_text_labels.append(brand)
+
+        theme_row = tk.Frame(header, bg=COLORS["bg"])
+        theme_row.pack(side="right", anchor="e")
+        self._bg_frames.append(theme_row)
+
+        self.theme_label = tk.Label(
+            theme_row,
+            text="Тёмная тема",
+            font=FONTS["small"],
+            fg=COLORS["muted"],
+            bg=COLORS["bg"],
+        )
+        self.theme_label.pack(side="left", padx=(0, 8))
+        self._bg_muted_labels.append(self.theme_label)
+
+        self.theme_toggle = ThemeToggle(theme_row, self._toggle_theme)
+        self.theme_toggle.set_on(self._theme == "dark")
+        self.theme_toggle.pack(side="left")
+
+        tab_row = tk.Frame(root, bg=COLORS["bg"])
+        tab_row.pack(fill="x", pady=(12, 14))
+        self._bg_frames.append(tab_row)
+        self._tab = tk.StringVar(value="download")
+        self._tab_buttons: list[tk.Radiobutton] = []
+        self._tab_pages: dict[str, tk.Frame] = {}
+        for key, title in (("download", "Загрузки"), ("convert", "Конвертер в MP4")):
+            button = tk.Radiobutton(
+                tab_row, text=title, variable=self._tab, value=key,
+                command=self._show_tab, indicatoron=False, font=FONTS["body"],
+                bd=0, padx=16, pady=7, cursor="hand2",
+            )
+            button.pack(side="left", padx=(0, 8))
+            self._tab_buttons.append(button)
+            page = tk.Frame(root, bg=COLORS["bg"])
+            self._tab_pages[key] = page
+            self._bg_frames.append(page)
+
+        self._build_download_tab(self._tab_pages["download"])
+        self._build_converter_tab(self._tab_pages["convert"])
+        self._show_tab()
+        self.url_entry.focus_set()
+
+    def _show_tab(self) -> None:
+        selected = self._tab.get()
+        for key, page in self._tab_pages.items():
+            if key != selected:
+                page.pack_forget()
+        self._tab_pages[selected].pack(fill="both", expand=True)
+        self._style_tabs()
+
+    def _style_tabs(self) -> None:
+        for button in self._tab_buttons:
+            selected = button.cget("value") == self._tab.get()
+            selected_bg = LIGHT["accent_hover"] if self._theme == "light" else COLORS["accent"]
+            selected_fg = "#FFFFFF" if self._theme == "light" else COLORS["bg"]
+            fg = selected_fg if selected else COLORS["text"]
+            button.configure(
+                bg=COLORS["ghost"], fg=fg,
+                activebackground=selected_bg if selected else COLORS["ghost_hover"],
+                activeforeground=fg, selectcolor=selected_bg,
+                highlightbackground=COLORS["bg"], highlightcolor=COLORS["accent"],
+            )
+
+    def _build_download_tab(self, page: tk.Frame) -> None:
         # Actions first (side=bottom) so they never get clipped by expanding content
-        actions = tk.Frame(root, bg=COLORS["bg"])
+        actions = tk.Frame(page, bg=COLORS["bg"])
         actions.pack(side="bottom", fill="x", pady=(12, 0))
         self._bg_frames.append(actions)
 
@@ -752,63 +854,36 @@ class YouTubeDownloaderApp(tk.Tk):
         )
         browser_btn.pack(side="right", padx=(0, 10))
 
-        # Scrollable-feeling content above buttons
-        content = tk.Frame(root, bg=COLORS["bg"])
-        content.pack(side="top", fill="both", expand=True)
+        # Scrollable content above the action bar (mouse wheel + scrollbar)
+        scroll_wrap = tk.Frame(page, bg=COLORS["bg"])
+        scroll_wrap.pack(side="top", fill="both", expand=True)
+        self._bg_frames.append(scroll_wrap)
+
+        self._main_canvas = tk.Canvas(
+            scroll_wrap,
+            bg=COLORS["bg"],
+            highlightthickness=0,
+            bd=0,
+        )
+        self._main_scroll = tk.Scrollbar(
+            scroll_wrap,
+            orient="vertical",
+            command=self._main_canvas.yview,
+        )
+        self._main_canvas.configure(yscrollcommand=self._main_scroll.set)
+        self._main_scroll.pack(side="right", fill="y")
+        self._main_canvas.pack(side="left", fill="both", expand=True)
+        self._bg_frames.append(self._main_canvas)
+
+        content = tk.Frame(self._main_canvas, bg=COLORS["bg"])
+        self._content = content
+        self._main_canvas_window = self._main_canvas.create_window(
+            (0, 0), window=content, anchor="nw"
+        )
+        content.bind("<Configure>", self._on_main_content_configure)
+        self._main_canvas.bind("<Configure>", self._on_main_canvas_configure)
+        self.bind_all("<MouseWheel>", self._on_mousewheel)
         self._bg_frames.append(content)
-
-        header = tk.Frame(content, bg=COLORS["bg"])
-        header.pack(fill="x")
-        self._bg_frames.append(header)
-
-        brand_row = tk.Frame(header, bg=COLORS["bg"])
-        brand_row.pack(side="left", anchor="w")
-        self._bg_frames.append(brand_row)
-
-        logo_path = resolve_app_asset("assets", "tubesave-32.png")
-        if logo_path is not None:
-            self._brand_logo = tk.PhotoImage(file=str(logo_path))
-            logo = tk.Label(brand_row, image=self._brand_logo, bg=COLORS["bg"], bd=0)
-            logo.pack(side="left", padx=(0, 10))
-            self._bg_image_labels.append(logo)
-
-        brand = tk.Label(
-            brand_row,
-            text=f"TubeSave  v{APP_VERSION}",
-            font=FONTS["brand"],
-            fg=COLORS["text"],
-            bg=COLORS["bg"],
-        )
-        brand.pack(side="left", anchor="w")
-        self._bg_text_labels.append(brand)
-
-        theme_row = tk.Frame(header, bg=COLORS["bg"])
-        theme_row.pack(side="right", anchor="e")
-        self._bg_frames.append(theme_row)
-
-        self.theme_label = tk.Label(
-            theme_row,
-            text="Тёмная тема",
-            font=FONTS["small"],
-            fg=COLORS["muted"],
-            bg=COLORS["bg"],
-        )
-        self.theme_label.pack(side="left", padx=(0, 8))
-        self._bg_muted_labels.append(self.theme_label)
-
-        self.theme_toggle = ThemeToggle(theme_row, self._toggle_theme)
-        self.theme_toggle.set_on(self._theme == "dark")
-        self.theme_toggle.pack(side="left")
-
-        subtitle = tk.Label(
-            content,
-            text="YouTube · VK · Я.Музыка · Iwara · PornHub · Rule34",
-            font=FONTS["body"],
-            fg=COLORS["muted"],
-            bg=COLORS["bg"],
-        )
-        subtitle.pack(anchor="w", pady=(2, 14))
-        self._bg_muted_labels.append(subtitle)
 
         # URL card
         url_card = Card(content)
@@ -845,7 +920,6 @@ class YouTubeDownloaderApp(tk.Tk):
         self._entries.append(self.url_entry)
         self._bind_clipboard(self.url_entry, flatten_whitespace=True)
         self.url_entry.bind("<Return>", lambda _e: self._start_download())
-        self.url_entry.focus_set()
 
         url_hint = tk.Label(
             url_inner,
@@ -1190,7 +1264,7 @@ class YouTubeDownloaderApp(tk.Tk):
 
         queue_hint = tk.Label(
             queue_inner,
-            text="Пока качается одно видео, новые ссылки ждут здесь. «Отмена» останавливает только текущее.",
+            text="У каждой загрузки есть кнопка «Отменить», в том числе у ожидающих в очереди.",
             font=FONTS["small"],
             fg=COLORS["muted"],
             bg=COLORS["surface"],
@@ -1233,14 +1307,6 @@ class YouTubeDownloaderApp(tk.Tk):
                 self._queue_canvas_window, width=e.width
             ),
         )
-        self._queue_canvas.bind(
-            "<MouseWheel>",
-            lambda e: self._queue_canvas.yview_scroll(int(-e.delta / 120), "units"),
-        )
-        self._queue_inner.bind(
-            "<MouseWheel>",
-            lambda e: self._queue_canvas.yview_scroll(int(-e.delta / 120), "units"),
-        )
         self._surface_frames.append(self._queue_inner)
 
         self.queue_empty_var = tk.StringVar(
@@ -1258,12 +1324,12 @@ class YouTubeDownloaderApp(tk.Tk):
         )
         self.queue_empty_label.pack(fill="x")
 
-        # Log card — expands, but never pushes buttons off-screen
+        # Log card (fixed height so the page can scroll to Queue above)
         log_card = Card(content)
-        log_card.pack(fill="both", expand=True)
+        log_card.pack(fill="x", pady=(0, 4))
         self._cards.append(log_card)
         log_inner = tk.Frame(log_card, bg=COLORS["surface"])
-        log_inner.pack(fill="both", expand=True, padx=16, pady=12)
+        log_inner.pack(fill="x", padx=16, pady=12)
         self._surface_frames.append(log_inner)
 
         log_title = tk.Label(
@@ -1278,7 +1344,7 @@ class YouTubeDownloaderApp(tk.Tk):
 
         self.log_text = tk.Text(
             log_inner,
-            height=5,
+            height=6,
             wrap="word",
             font=FONTS["mono"],
             bg=COLORS["ghost"],
@@ -1289,8 +1355,226 @@ class YouTubeDownloaderApp(tk.Tk):
             pady=8,
             state="disabled",
         )
-        self.log_text.pack(fill="both", expand=True, pady=(6, 0))
+        self.log_text.pack(fill="x", pady=(6, 0))
         self._bind_log_clipboard(self.log_text)
+
+    def _build_converter_tab(self, page: tk.Frame) -> None:
+        card = Card(page)
+        card.pack(fill="x")
+        self._cards.append(card)
+        inner = tk.Frame(card, bg=COLORS["surface"])
+        inner.pack(fill="x", padx=16, pady=14)
+        self._surface_frames.append(inner)
+
+        self._convert_source = tk.StringVar()
+        self._convert_destination = tk.StringVar()
+        self._convert_status = tk.StringVar(value="Выберите видеофайл для конвертации.")
+        self._convert_source_button = self._add_converter_field(
+            inner, "Исходное видео", self._convert_source, "Выбрать файл", self._choose_video
+        )
+        self._convert_destination_button = self._add_converter_field(
+            inner, "Сохранить MP4 как", self._convert_destination, "Изменить", self._choose_mp4
+        )
+
+        progress_row = tk.Frame(inner, bg=COLORS["surface"])
+        progress_row.pack(fill="x", pady=(6, 8))
+        self._surface_frames.append(progress_row)
+        self._convert_percent = tk.StringVar(value="0%")
+        percent_label = tk.Label(
+            progress_row, textvariable=self._convert_percent, width=6, anchor="e",
+            font=FONTS["small"], bg=COLORS["surface"], fg=COLORS["text"],
+        )
+        percent_label.pack(side="right", padx=(8, 0))
+        self._surface_text_labels.append(percent_label)
+        self._convert_progress = ProgressBar(progress_row)
+        self._convert_progress.pack(side="left", fill="x", expand=True)
+        status = tk.Label(
+            inner, textvariable=self._convert_status, font=FONTS["small"],
+            bg=COLORS["surface"], fg=COLORS["muted"], justify="left", wraplength=760,
+        )
+        status.pack(anchor="w")
+        self._surface_muted_labels.append(status)
+
+        actions = tk.Frame(page, bg=COLORS["bg"])
+        actions.pack(fill="x", side="bottom", pady=(12, 0))
+        self._bg_frames.append(actions)
+        self._convert_button = self._register_pill(
+            PillButton(actions, "Конвертировать", self._start_conversion, primary=True, width=154)
+        )
+        self._convert_button.pack(side="left")
+        self._convert_cancel_button = self._register_pill(
+            PillButton(actions, "Отмена", self._cancel_conversion, danger=True, width=110)
+        )
+        self._convert_cancel_button.pack(side="left", padx=(10, 0))
+        exit_btn = self._register_pill(PillButton(actions, "Выход", self._quit_app, width=100))
+        exit_btn.pack(side="right")
+        self._sync_converter_buttons()
+
+    def _add_converter_field(
+        self, parent: tk.Frame, title: str, value: tk.StringVar, action: str, command
+    ) -> PillButton:
+        label = tk.Label(
+            parent, text=title, font=FONTS["title"], bg=COLORS["surface"], fg=COLORS["text"],
+        )
+        label.pack(anchor="w")
+        self._surface_text_labels.append(label)
+        row = tk.Frame(parent, bg=COLORS["surface"])
+        row.pack(fill="x", pady=(6, 12))
+        self._surface_frames.append(row)
+        entry = tk.Entry(
+            row, textvariable=value, state="readonly", font=FONTS["body"],
+            readonlybackground=COLORS["ghost"], fg=COLORS["text"],
+            relief="flat", highlightthickness=1, highlightbackground=COLORS["border"],
+            highlightcolor=COLORS["accent"],
+        )
+        entry.pack(side="left", fill="x", expand=True, ipady=7, ipadx=8)
+        self._entries.append(entry)
+        button = self._register_pill(
+            PillButton(row, action, command, width=124, height=36), parent_key="surface"
+        )
+        button.pack(side="left", padx=(10, 0))
+        return button
+
+    def _sync_converter_buttons(self) -> None:
+        ready = bool(self._convert_source.get()) and not self._converting
+        self._convert_source_button.set_enabled(not self._converting)
+        self._convert_destination_button.set_enabled(ready)
+        self._convert_button.set_enabled(ready)
+        self._convert_cancel_button.set_enabled(
+            self._converting and not self._conversion_cancel.is_set()
+        )
+
+    def _set_conversion_progress(self, percent: int | None) -> None:
+        if percent is None:
+            self._convert_percent.set("—")
+            self._convert_progress.start_indeterminate()
+        else:
+            self._convert_percent.set(f"{percent}%")
+            self._convert_progress.set_value(percent)
+
+    def _choose_video(self) -> None:
+        filename = filedialog.askopenfilename(
+            parent=self,
+            title="Выберите видеофайл",
+            filetypes=[
+                ("Видеофайлы", "*.mov *.mkv *.avi *.webm *.mp4 *.m4v *.wmv *.mpg *.mpeg *.ts *.m2ts *.flv *.3gp *.ogv"),
+                ("Все файлы", "*"),
+            ],
+        )
+        if not filename:
+            return
+        source = Path(filename)
+        destination = source.with_suffix(".mp4")
+        index = 2
+        while os.path.lexists(destination):
+            destination = source.with_name(f"{source.stem} ({index}).mp4")
+            index += 1
+        self._convert_source.set(str(source))
+        self._convert_destination.set(str(destination))
+        self._convert_status.set("Готово к конвертации.")
+        self._set_conversion_progress(0)
+        self._sync_converter_buttons()
+
+    def _choose_mp4(self) -> None:
+        destination = Path(self._convert_destination.get())
+        filename = filedialog.asksaveasfilename(
+            parent=self,
+            title="Сохранить MP4 как",
+            initialdir=str(destination.parent),
+            initialfile=destination.name,
+            defaultextension=".mp4",
+            filetypes=[("Видео MP4", "*.mp4")],
+            confirmoverwrite=False,
+        )
+        if filename:
+            self._convert_destination.set(filename)
+            self._convert_status.set("Готово к конвертации.")
+            self._set_conversion_progress(0)
+
+    def _start_conversion(self) -> None:
+        if self._converting or not self._convert_source.get():
+            return
+        source = Path(self._convert_source.get())
+        destination = Path(self._convert_destination.get())
+        self._conversion_cancel.clear()
+        self._converting = True
+        self._sync_converter_buttons()
+        self._convert_status.set("Конвертация в MP4…")
+        self._set_conversion_progress(None)
+
+        def worker() -> None:
+            try:
+                convert_to_mp4(
+                    source, destination, self._conversion_cancel,
+                    progress_callback=lambda percent: self._events.put(("conversion_progress", percent)),
+                )
+            except ConversionCancelled:
+                result = (False, "Конвертация отменена.")
+            except Exception as exc:
+                result = (False, f"Не удалось конвертировать видео.\n{exc}")
+            else:
+                result = (True, "Готово. MP4 сохранён.")
+            self._events.put(("conversion_finished", result))
+
+        # Let FFmpeg stop and the temporary directory get cleaned up on exit.
+        threading.Thread(target=worker, name="TubeSaveConverter", daemon=False).start()
+
+    def _cancel_conversion(self) -> None:
+        self._conversion_cancel.set()
+        self._convert_status.set("Отмена конвертации…")
+        self._sync_converter_buttons()
+
+    def _on_main_content_configure(self, _event: tk.Event | None = None) -> None:
+        canvas = getattr(self, "_main_canvas", None)
+        if canvas is None:
+            return
+        canvas.configure(scrollregion=canvas.bbox("all") or (0, 0, 0, 0))
+
+    def _on_main_canvas_configure(self, event: tk.Event) -> None:
+        canvas = getattr(self, "_main_canvas", None)
+        window = getattr(self, "_main_canvas_window", None)
+        if canvas is None or window is None:
+            return
+        canvas.itemconfigure(window, width=event.width)
+        self._on_main_content_configure()
+
+    def _widget_is_under(self, widget: tk.Misc | None, *targets: tk.Misc | None) -> bool:
+        wanted = {t for t in targets if t is not None}
+        if not wanted:
+            return False
+        current: tk.Misc | None = widget
+        while current is not None:
+            if current in wanted:
+                return True
+            current = getattr(current, "master", None)
+        return False
+
+    def _on_mousewheel(self, event: tk.Event) -> str | None:
+        widget = getattr(event, "widget", None)
+        if not self._widget_is_under(widget, self):
+            return None
+
+        delta = int(-event.delta / 120) if event.delta else 0
+        if delta == 0:
+            return None
+
+        if isinstance(widget, tk.Text):
+            widget.yview_scroll(delta, "units")
+            return "break"
+
+        if self._widget_is_under(
+            widget,
+            getattr(self, "_queue_canvas", None),
+            getattr(self, "_queue_inner", None),
+        ):
+            self._queue_canvas.yview_scroll(delta, "units")
+            return "break"
+
+        canvas = getattr(self, "_main_canvas", None)
+        if canvas is not None and canvas.winfo_ismapped():
+            canvas.yview_scroll(delta, "units")
+            return "break"
+        return None
 
     def _bind_log_clipboard(self, widget: tk.Text) -> None:
         def copy_selection(_event: tk.Event | None = None) -> str:
@@ -1385,6 +1669,7 @@ class YouTubeDownloaderApp(tk.Tk):
         for entry in self._entries:
             entry.configure(
                 bg=COLORS["ghost"],
+                readonlybackground=COLORS["ghost"],
                 fg=COLORS["text"],
                 insertbackground=COLORS["text"],
                 highlightbackground=COLORS["border"],
@@ -1392,6 +1677,8 @@ class YouTubeDownloaderApp(tk.Tk):
             )
 
         self.log_text.configure(bg=COLORS["ghost"], fg=COLORS["text"])
+        if getattr(self, "_main_canvas", None) is not None:
+            self._main_canvas.configure(bg=COLORS["bg"])
         self._queue_canvas.configure(bg=COLORS["ghost"])
         self._queue_inner.configure(bg=COLORS["ghost"])
         self.queue_empty_label.configure(fg=COLORS["muted"], bg=COLORS["ghost"])
@@ -1402,8 +1689,11 @@ class YouTubeDownloaderApp(tk.Tk):
         self.theme_toggle.configure(bg=COLORS["bg"])
         self.theme_toggle.set_on(self._theme == "dark")
 
+        self._style_tabs()
         self.progress.configure(bg=COLORS["surface"])
         self.progress._draw()
+        self._convert_progress.configure(bg=COLORS["surface"])
+        self._convert_progress._draw()
 
         for button, parent_key in self._pill_buttons:
             button.configure(bg=COLORS[parent_key])
@@ -1561,7 +1851,8 @@ class YouTubeDownloaderApp(tk.Tk):
         if self._update_deferred_logged:
             return
         self._update_deferred_logged = True
-        self._log("Обновление отложено: идёт скачивание")
+        activity = "конвертация" if self._converting else "скачивание"
+        self._log(f"Обновление отложено: идёт {activity}")
 
     def _retry_update_later(self, callback) -> None:
         self._note_update_deferred()
@@ -1799,7 +2090,10 @@ class YouTubeDownloaderApp(tk.Tk):
 
     def _quit_app(self) -> None:
         self._cancel_event.set()
+        self._conversion_cancel.set()
         self._stop_tray()
+        with contextlib.suppress(Exception):
+            self.unbind_all("<MouseWheel>")
         bridge = getattr(self, "_bridge", None)
         if bridge is not None:
             with contextlib.suppress(Exception):
@@ -1867,7 +2161,7 @@ class YouTubeDownloaderApp(tk.Tk):
         now = time.monotonic()
         stamp = (
             f"{url}|{int(bool(audio_only))}|"
-            f"{requested_quality or self._quality}|{requested_format or self._audio_format}"
+            f"{requested_quality or self._quality}|{requested_format or self._audio_format}|{int(auto_start)}"
         )
         last = self._last_external
         if last and last[0] == stamp and (now - last[1]) < 6:
@@ -1923,10 +2217,14 @@ class YouTubeDownloaderApp(tk.Tk):
                 quiet=True,
                 cookies=getattr(self, "_pending_cookies", "") or "",
             )
+            self._pending_cookies = ""
             waiting = self._is_downloading or len(self._pending_jobs()) > 1
             prefix = "В очередь" if waiting else "Скачивание в фоне"
             notify_windows("TubeSave", f"{prefix} · {kind} · {quality_label}")
             self._pump_queue()
+        else:
+            self._tab.set("download")
+            self._show_tab()
 
     def _show_browser_help(self) -> None:
         folder = extension_dir()
@@ -1962,7 +2260,7 @@ class YouTubeDownloaderApp(tk.Tk):
         )
 
     def _queue_blocks_update(self) -> bool:
-        return self._is_downloading or bool(self._pending_jobs())
+        return self._converting or self._is_downloading or bool(self._pending_jobs())
 
     def _pending_jobs(self) -> list[QueueJob]:
         return [job for job in getattr(self, "_queue_jobs", []) if job.status == "pending"]
@@ -2076,16 +2374,23 @@ class YouTubeDownloaderApp(tk.Tk):
         if not self._finished_jobs():
             return
         self._queue_jobs = [
-            job for job in self._queue_jobs if job.status in {"pending", "running"}
+            job for job in self._queue_jobs if job.status in {"pending", "running", "cancelling"}
         ]
         self._refresh_queue_ui()
 
     def _remove_queue_job(self, job_id: int) -> None:
-        self._queue_jobs = [
-            job
-            for job in self._queue_jobs
-            if not (job.id == job_id and job.status == "pending")
-        ]
+        job = next((job for job in self._queue_jobs if job.id == job_id), None)
+        if job is None:
+            return
+        if job.status == "running" and job is self._active_job:
+            self._cancel_download()
+            return
+        if job.status != "pending":
+            return
+        job.status = "cancelled"
+        job.message = "Отменено до начала загрузки"
+        self._log(f"Отменено в очереди: {job.title}")
+        self._trim_finished_jobs()
         self._refresh_queue_ui()
 
     def _refresh_queue_ui(self) -> None:
@@ -2115,6 +2420,7 @@ class YouTubeDownloaderApp(tk.Tk):
         status_fg = {
             "pending": COLORS["muted"],
             "running": COLORS["accent"],
+            "cancelling": COLORS["muted"],
             "done": COLORS["success"],
             "error": COLORS["danger"],
             "cancelled": COLORS["muted"],
@@ -2151,11 +2457,11 @@ class YouTubeDownloaderApp(tk.Tk):
             )
             state.pack(side="right")
 
-            if job.status == "pending":
+            if job.status in {"pending", "running"}:
                 remove = tk.Label(
                     row,
-                    text="×",
-                    font=FONTS["title"],
+                    text="Отменить",
+                    font=FONTS["small"],
                     fg=COLORS["muted"],
                     bg=COLORS["ghost"],
                     cursor="hand2",
@@ -2164,13 +2470,9 @@ class YouTubeDownloaderApp(tk.Tk):
                 remove.pack(side="right")
                 remove.bind("<Button-1>", lambda _e, jid=job.id: self._remove_queue_job(jid))
 
-            row.bind(
-                "<MouseWheel>",
-                lambda e: self._queue_canvas.yview_scroll(int(-e.delta / 120), "units"),
-            )
-
         self._queue_inner.update_idletasks()
         self._queue_canvas.configure(scrollregion=self._queue_canvas.bbox("all") or (0, 0, 0, 0))
+        self._on_main_content_configure()
         self._sync_action_buttons()
 
     def _sync_action_buttons(self) -> None:
@@ -2180,7 +2482,10 @@ class YouTubeDownloaderApp(tk.Tk):
         self.info_btn.set_enabled(not self._is_busy)
         self.download_btn.set_enabled(not fetching)
         self.audio_btn.set_enabled(not fetching)
-        self.cancel_btn.set_enabled(self._is_downloading or bool(self._pending_jobs()))
+        self.cancel_btn.set_enabled(
+            (self._is_downloading and not self._cancel_event.is_set())
+            or (not self._is_downloading and bool(self._pending_jobs()))
+        )
         clear_pending = getattr(self, "clear_queue_btn", None)
         clear_done = getattr(self, "clear_done_btn", None)
         if clear_pending is not None:
@@ -2198,10 +2503,13 @@ class YouTubeDownloaderApp(tk.Tk):
     def _cancel_download(self) -> None:
         if self._is_downloading:
             self._cancel_event.set()
+            if self._active_job is not None:
+                self._active_job.status = "cancelling"
             self.cancel_btn.set_enabled(False)
             self.status_var.set("Отмена…")
             self._set_stage("Отмена")
             self._log("Отмена текущей загрузки…")
+            self._refresh_queue_ui()
             return
         if self._pending_jobs():
             self._clear_pending_jobs()
@@ -2283,6 +2591,15 @@ class YouTubeDownloaderApp(tk.Tk):
                 self.eta_var.set(f"ETA: {payload}")
             elif event == "size":
                 self.size_var.set(f"Размер: {payload}")
+            elif event == "conversion_progress":
+                if not self._conversion_cancel.is_set():
+                    self._set_conversion_progress(int(payload))
+            elif event == "conversion_finished":
+                success, message = payload  # type: ignore[misc]
+                self._converting = False
+                self._set_conversion_progress(100 if success else 0)
+                self._convert_status.set(message)
+                self._sync_converter_buttons()
             elif event == "done":
                 success, message = payload  # type: ignore[misc]
                 job = self._active_job
@@ -2390,10 +2707,7 @@ class YouTubeDownloaderApp(tk.Tk):
             if quiet:
                 notify_windows("TubeSave", "Неверная ссылка")
             else:
-                messagebox.showwarning(
-                    "Ссылка",
-                    "Неверная ссылка. Поддерживаются:\n" + SUPPORTED_SITES_HINT,
-                )
+                messagebox.showwarning("Ссылка", "Не удалось распознать ссылку на видео.")
             return None
         folder = self._validate_folder(quiet=quiet)
         if folder is None:
@@ -2483,6 +2797,7 @@ class YouTubeDownloaderApp(tk.Tk):
             ):
                 self.status_var.set("Уже в очереди")
             return
+        self._pending_cookies = ""
         pending = len(self._pending_jobs())
         if self._is_downloading and pending:
             self.status_var.set(f"Добавлено в очередь · {pending} в ожидании")
@@ -2527,8 +2842,13 @@ class YouTubeDownloaderApp(tk.Tk):
         cookies = job.cookies
         start_time = job.start_time
         end_time = job.end_time
+        diagnostics = LastDownloadLog({
+            "url": url, "media_label": short_media_label(url), "audio_only": audio_only, "quality": selected_quality,
+            "audio_format": selected_audio_format, "start_time": start_time, "end_time": end_time,
+        }, cookies=cookies)
 
         def status_callback(message: str) -> None:
+            diagnostics.record(message)
             stage_map = {
                 "Получение информации о видео…": "Метаданные",
                 "Объединение видео и аудио…": "Слияние",
@@ -2542,6 +2862,9 @@ class YouTubeDownloaderApp(tk.Tk):
                 "Перекодирование AAC → MP3…": "MP3",
                 "Обход блокировки…": "Обход",
                 "Обрезка по времени…": "Обрезка",
+                "Проверка совместимости с Premiere Pro…": "Проверка кодеков",
+                "Подготовка для Premiere Pro: H.264 + AAC…": "Совместимость Premiere Pro",
+                "Подготовка для Premiere Pro: ProRes (10 бит / HDR)…": "Совместимость Premiere Pro",
             }
             stage = stage_map.get(message)
             if stage is None and message.startswith("Подключение к "):
@@ -2550,6 +2873,8 @@ class YouTubeDownloaderApp(tk.Tk):
                 stage = "Повтор"
             if stage:
                 self._events.put(("stage", stage))
+                if stage == "Совместимость Premiere Pro":
+                    self._events.put(("progress_mode", "indeterminate"))
             self._events.put(("status", message))
 
         def progress_hook(data: dict) -> None:
@@ -2585,10 +2910,10 @@ class YouTubeDownloaderApp(tk.Tk):
                     self._events.put(("log", f"Фрагмент: {filename}"))
 
         def worker() -> None:
-            sink = io.StringIO()
+            sink = diagnostics.output
             try:
-                with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-                    filepath = download_video(
+                with diagnostics.capture(), contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                    filepath = run_download(
                         url,
                         folder,
                         progress_hook=progress_hook,
@@ -2614,12 +2939,17 @@ class YouTubeDownloaderApp(tk.Tk):
                 if self._cancel_event.is_set():
                     self._events.put(("cancelled", "Загрузка отменена, файлы удалены"))
                     return
-                log_output = sink.getvalue().strip()
+                log_path = None if isinstance(exc, DownloadWorkerError) else diagnostics.save_error(exc)
+                log_output = diagnostics.redact(sink.getvalue().strip())
                 if log_output:
                     self._events.put(("log", log_output[-1200:]))
-                self._events.put(("done", (False, str(exc))))
+                message = diagnostics.redact(str(exc))
+                if log_path is not None:
+                    message += f"\n\nЛог последней загрузки: {log_path}"
+                self._events.put(("done", (False, message)))
 
-        threading.Thread(target=worker, daemon=True).start()
+        # On exit, finish stopping the child and removing its workspace.
+        threading.Thread(target=worker, daemon=False).start()
 
 
 def _handoff_to_running(pending: list[tuple[str, bool, bool, str, str]], timeout: float = 20.0) -> bool:
@@ -2643,6 +2973,14 @@ def _handoff_to_running(pending: list[tuple[str, bool, bool, str, str]], timeout
 
 
 def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-runtime":
+        interpreter = tk.Tcl()
+        Path(sys.argv[2]).write_text(
+            json.dumps({"app_version": APP_VERSION, "extension_version": EXTENSION_VERSION,
+                        "tcl_version": interpreter.eval("info patchlevel")}),
+            encoding="utf-8",
+        )
+        return
     if "--native-messaging" in sys.argv:
         run_native_host()
         return

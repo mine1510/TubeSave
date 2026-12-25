@@ -1,4 +1,7 @@
 (() => {
+  // A service-worker restart may inject us into an already open SPA tab.
+  if (window.__tubeSaveYandexActive) return;
+  window.__tubeSaveYandexActive = true;
   const PANEL_ID = "tubesave-ym-panel";
   const WRAP_ID = "tubesave-ym-panel-wrap";
   const PAGE_ID = "tubesave-ym-btn";
@@ -20,11 +23,20 @@
   }
 
   function normalizeTrackHref(href) {
-    const id = trackIdFromText(href);
+    let parsed;
+    try {
+      parsed = new URL(href, location.origin);
+    } catch {
+      return null;
+    }
+    if (!/^(?:m\.)?music\.yandex\.(?:ru|com|by|kz|ua)$/i.test(parsed.hostname)) return null;
+    const id = trackIdFromText(parsed.pathname + parsed.hash) ||
+      ["trackId", "track_id", "track"].map((key) => parsed.searchParams.get(key))
+        .find((value) => /^\d+$/.test(value || ""));
     if (!id) {
       return null;
     }
-    const albumMatch = String(href).match(/\/album\/(\d+)/i);
+    const albumMatch = parsed.pathname.match(/\/album\/(\d+)/i);
     return buildTrackUrl(id, albumMatch ? albumMatch[1] : null);
   }
 
@@ -68,16 +80,10 @@
   }
 
   function trackFromPlayerLinks() {
-    const roots = [
-      document.querySelector("[class*='PlayerBar']"),
-      document.querySelector("[class*='player-controls']"),
-      document.querySelector("[data-testid='player']"),
-      document.querySelector("footer"),
-    ].filter(Boolean);
+    const roots = [findPlayerBar()].filter(Boolean);
 
-    const scopes = roots.length ? roots : [document.documentElement];
-    for (const root of scopes) {
-      const links = root.querySelectorAll("a[href*='/track/']");
+    for (const root of roots) {
+      const links = root.querySelectorAll("a[href*='/track/'], a[href*='trackId='], a[href*='track_id=']");
       for (const link of links) {
         const href = link.href || link.getAttribute("href") || "";
         const url = normalizeTrackHref(href);
@@ -88,7 +94,7 @@
     }
 
     const playingLink = document.querySelector(
-      "[class*='playing'] a[href*='/track/'], [class*='Playing'] a[href*='/track/'], [data-testid='track-row'][aria-current='true'] a[href*='/track/']"
+      ".d-track_playing a[href*='/track/'], [aria-current='true'] a[href*='/track/']"
     );
     if (playingLink) {
       return normalizeTrackHref(playingLink.href || playingLink.getAttribute("href") || "");
@@ -97,106 +103,11 @@
     return null;
   }
 
-  function trackFromExternalApi(timeoutMs = 700) {
-    return new Promise((resolve) => {
-      const token = `ts-ym-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      let done = false;
-
-      const finish = (url) => {
-        if (done) {
-          return;
-        }
-        done = true;
-        window.removeEventListener("tubesave-ym-track", onEvent);
-        resolve(url || null);
-      };
-
-      const onEvent = (event) => {
-        const detail = event && event.detail;
-        if (!detail || detail.token !== token) {
-          return;
-        }
-        finish(detail.url || null);
-      };
-
-      window.addEventListener("tubesave-ym-track", onEvent);
-
-      const script = document.createElement("script");
-      script.textContent = `
-        (function () {
-          var url = null;
-          try {
-            var api = window.externalAPI || window.ymPlayerApi;
-            if (api && typeof api.getCurrentTrack === "function") {
-              var track = api.getCurrentTrack();
-              if (track) {
-                var id = track.id || (track.track && track.track.id);
-                var albumId = track.albumId || (track.album && track.album.id);
-                if (id) {
-                  var origin = location.origin || "https://music.yandex.ru";
-                  url = albumId
-                    ? origin + "/album/" + albumId + "/track/" + id
-                    : origin + "/track/" + id;
-                }
-              }
-            }
-          } catch (err) {
-            console.warn("TubeSave YM API", err);
-          }
-          window.dispatchEvent(
-            new CustomEvent("tubesave-ym-track", {
-              detail: { token: "${token}", url: url },
-            })
-          );
-        })();
-      `;
-      (document.documentElement || document.head).appendChild(script);
-      script.remove();
-      setTimeout(() => finish(null), timeoutMs);
-    });
-  }
-
-  function looksLikeTrackPage() {
-    return Boolean(trackUrlFromLocation());
-  }
-
-  function isMyWavePage() {
-    if (looksLikeTrackPage()) {
-      return false;
-    }
-
-    const path = (location.pathname || "/").replace(/\/+$/, "") || "/";
-    if (/^\/(?:radio|rotor|station)(?:\/|$)/i.test(path)) {
-      return true;
-    }
-
-    if (path !== "/" && path !== "/home") {
-      return false;
-    }
-
-    const waveTitles = Array.from(
-      document.querySelectorAll("span, div, p, a, button, h1, h2, h3")
-    ).filter((el) => {
-      const text = (el.textContent || "").trim();
-      if (text !== "Моя волна" && text !== "My wave") {
-        return false;
-      }
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) {
-        return false;
-      }
-      // Title sits in the center player, not in the left sidebar list.
-      return rect.left > window.innerWidth * 0.22 && rect.top < window.innerHeight * 0.42;
-    });
-    if (waveTitles.length) {
-      return true;
-    }
-
-    return Boolean(
-      document.querySelector(
-        "[class*='Rotor'], [class*='WavePage'], [class*='StationPage'], [class*='MyWave']"
-      )
-    );
+  function trackFromExternalApi() {
+    // MAIN-world execution via the extension API is not blocked by page CSP.
+    return chrome.runtime.sendMessage({ type: "tubesave-yandex-current-track" })
+      .then((response) => response?.url ? normalizeTrackHref(response.url) : null)
+      .catch(() => null);
   }
 
   function myWaveCornerOffset() {
@@ -212,6 +123,7 @@
   }
 
   function applyCornerPosition(wrap) {
+    wrap.style.position = "fixed";
     wrap.style.display = "flex";
     wrap.style.left = "auto";
     wrap.style.top = "auto";
@@ -220,6 +132,7 @@
   }
 
   function applyAnchorPosition(wrap, anchor) {
+    wrap.style.position = "fixed";
     wrap.style.right = "auto";
     wrap.style.bottom = "auto";
     wrap.style.display = "flex";
@@ -231,11 +144,7 @@
     if (fromPlayer) {
       return fromPlayer;
     }
-    const fromLocation = trackUrlFromLocation();
-    if (fromLocation) {
-      return fromLocation;
-    }
-    return trackFromExternalApi();
+    return await trackFromExternalApi() || trackUrlFromLocation();
   }
 
   function stylePanel(btn) {
@@ -309,6 +218,17 @@
     }
 
     const barRect = bar.getBoundingClientRect();
+    // Collection controls can sit inside a taller tooltip/actions wrapper.
+    // Align to the playback row instead of that wrapper's top/height.
+    const playback = Array.from(bar.querySelectorAll("button[aria-label], [role='button'][aria-label]"))
+      .find((el) => {
+        const label = el.getAttribute("aria-label") || "";
+        const rect = el.getBoundingClientRect();
+        return /^(?:пауза|воспроизвести|pause|play)(?:\s|$)/i.test(label) &&
+          rect.width > 0 && rect.height > 0 && rect.top >= barRect.top && rect.bottom <= barRect.bottom;
+      });
+    const rowRect = playback ? playback.getBoundingClientRect() : barRect;
+    const top = rowRect.top + (rowRect.height - 36) / 2;
     const rightControls = Array.from(
       bar.querySelectorAll("button[aria-label], [role='button'][aria-label]")
     )
@@ -323,7 +243,8 @@
       })
       .filter((el) => {
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0 && rect.left > barRect.left + barRect.width * 0.45;
+        return rect.width > 0 && rect.height > 0 && rect.top >= barRect.top &&
+          rect.bottom <= barRect.bottom && rect.left > barRect.left + barRect.width * 0.45;
       })
       .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
 
@@ -332,7 +253,7 @@
       const rect = target.getBoundingClientRect();
       return {
         left: rect.left - 42,
-        top: rect.top + (rect.height - 36) / 2,
+        top,
       };
     }
 
@@ -342,7 +263,7 @@
       if (rect.width > 0 && rect.height > 0) {
         return {
           left: rect.left - 42,
-          top: rect.top + (rect.height - 36) / 2,
+          top,
         };
       }
     }
@@ -350,24 +271,63 @@
     if (barRect.width > 0 && barRect.height > 0) {
       return {
         left: barRect.right - 196,
-        top: barRect.top + (barRect.height - 36) / 2,
+        top,
       };
     }
     return null;
+  }
+
+  function mountInPlayerRow() {
+    const bar = findPlayerBar();
+    if (!bar) return false;
+    const barRect = bar.getBoundingClientRect();
+    const rows = Array.from(bar.querySelectorAll("div, section, ul, nav"))
+      .filter((el) => {
+        if (el === panelWrap || panelWrap.contains(el)) return false;
+        const rect = el.getBoundingClientRect();
+        const css = getComputedStyle(el);
+        return /^(?:inline-)?flex$/.test(css.display) && css.flexDirection === "row" &&
+          rect.width >= 80 && rect.height >= 28 && rect.height <= 120 &&
+          rect.left > barRect.left + barRect.width * 0.45 &&
+          rect.top >= barRect.top && rect.bottom <= barRect.bottom &&
+          el.querySelectorAll("button, [role='button']").length >= 2;
+      })
+      .sort((a, b) => a.getBoundingClientRect().width - b.getBoundingClientRect().width);
+    const barCss = getComputedStyle(bar);
+    const host = rows[0] || (/^(?:inline-)?flex$/.test(barCss.display) &&
+      barCss.flexDirection === "row" ? bar : null);
+    if (!host) return false;
+
+    // Native flex layout handles zoom, transforms and page-specific offsets.
+    // Viewport coordinates are only used for the floating fallback.
+    if (panelWrap.parentElement !== host) host.insertBefore(panelWrap, host.firstChild);
+    Object.assign(panelWrap.style, {
+      position: "static", inset: "auto", left: "auto", top: "auto", right: "auto", bottom: "auto",
+      transform: "none", display: "inline-flex", alignSelf: "center", flex: "0 0 36px",
+      width: "36px", height: "36px", margin: "0 6px", padding: "0", boxSizing: "border-box",
+    });
+    for (const [key, value] of Object.entries({
+      position: "static", top: "auto", left: "auto", right: "auto", bottom: "auto",
+      transform: "none", translate: "none", margin: "0", "align-self": "center",
+    })) panelBtn.style.setProperty(key, value, "important");
+    return true;
   }
 
   function positionPanelWrap() {
     if (!panelWrap) {
       return false;
     }
-    if (isMyWavePage()) {
+    if (mountInPlayerRow()) return true;
+    if (panelWrap.parentElement !== document.documentElement) {
+      document.documentElement.appendChild(panelWrap);
+    }
+    panelWrap.style.margin = "0";
+    panelWrap.style.flex = "none";
+    const anchor = findPanelAnchor();
+    if (!anchor || anchor.left < 0 || anchor.top < 0 ||
+        anchor.left + 36 > window.innerWidth || anchor.top + 36 > window.innerHeight) {
       applyCornerPosition(panelWrap);
       return true;
-    }
-    const anchor = findPanelAnchor();
-    if (!anchor) {
-      panelWrap.style.display = "none";
-      return false;
     }
     applyAnchorPosition(panelWrap, anchor);
     return true;
@@ -462,30 +422,31 @@
     ev.stopPropagation();
     const btn = ev.currentTarget;
     btn.disabled = true;
-    const url = await resolveTrackUrl();
-    if (!url) {
-      flash(btn, "!", "#B00020");
-      btn.disabled = false;
-      return;
-    }
-    if (window.TubeSaveLaunchProtocol) {
-      window.TubeSaveLaunchProtocol(url, true, "best");
-    }
-    flash(btn, "…", "#C45C26");
     try {
+      const url = btn.id === PAGE_ID
+        ? trackUrlFromLocation() || await resolveTrackUrl()
+        : await resolveTrackUrl();
+      if (!url) throw new Error("Не найден текущий трек. Запустите трек в плеере или откройте его страницу.");
+      const protocolFired = Boolean(window.TubeSaveLaunchProtocol?.(url, true, "best"));
+      flash(btn, "…", "#C45C26");
       const response = await chrome.runtime.sendMessage({
         type: "tubesave-download",
         url,
         audio_only: true,
-        protocol_fired: true,
+        protocol_fired: protocolFired,
       });
       if (response && response.ok) {
         flash(btn, "✓", "#1B7F4B");
       } else {
+        btn.title = response?.error || "TubeSave не ответил. Откройте приложение и повторите.";
         flash(btn, "!", "#B00020");
         console.warn(response && response.error);
       }
     } catch (err) {
+      const error = String(err?.message || err);
+      btn.title = /context invalidated|receiving end does not exist/i.test(error)
+        ? "Расширение обновилось. Перезагрузите вкладку Яндекс.Музыки."
+        : error;
       flash(btn, "!", "#B00020");
       console.warn(err);
     } finally {
@@ -494,15 +455,17 @@
   }
 
   function findPlayerBar() {
-    return (
-      document.querySelector("[class*='PlayerBarDesktop']") ||
-      document.querySelector("[class*='PlayerBar']") ||
-      document.querySelector("[class*='player-bar']") ||
-      document.querySelector("[data-testid='player-bar']") ||
-      document.querySelector("[data-testid='player']") ||
-      document.querySelector(".player-controls") ||
-      null
+    const bars = document.querySelectorAll(
+      "[class*='PlayerBarDesktop'], [class*='PlayerBar_root'], [class*='PlayerBar'][class*='root'], " +
+      "[class*='player-bar'], [data-testid='player-bar'], [data-testid='player'], [class*='player-controls']"
     );
+    return Array.from(bars).filter((bar) => {
+      const rect = bar.getBoundingClientRect();
+      // The broad legacy class selector also matches a full-width progress strip.
+      // Its 4px height centers a 36px button ABOVE the real 90px playback row.
+      // It can even be wider than the bar, so sorting by width alone picks it.
+      return rect.width >= 160 && rect.height >= 40 && rect.bottom > 0 && rect.top < window.innerHeight;
+    }).sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0] || null;
   }
 
   function findPanelActionsHost(bar) {
@@ -534,6 +497,7 @@
       if (el.closest(`#${PANEL_ID}`)) {
         return false;
       }
+      if (panelWrap && (el === panelWrap || panelWrap.contains(el))) return false;
       const buttons = el.querySelectorAll("button, [role='button'], a");
       if (buttons.length < 2 || buttons.length > 10) {
         return false;
@@ -576,6 +540,7 @@
   }
 
   function ensurePageButton() {
+    if (!trackUrlFromLocation()) return;
     const host = findPageHost();
     if (!host || document.getElementById(PAGE_ID)) {
       return;
@@ -588,7 +553,7 @@
 
   function ensureFloatFallback(needFloat) {
     const existing = document.getElementById(FLOAT_ID);
-    if (!needFloat || isMyWavePage()) {
+    if (!needFloat) {
       existing?.remove();
       return;
     }
@@ -608,12 +573,28 @@
   }
 
   ensureButtons();
-  const observer = new MutationObserver(() => ensureButtons());
+  let scheduled = false;
+  function scheduleButtons() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      ensureButtons();
+    });
+  }
+  const observer = new MutationObserver(scheduleButtons);
   observer.observe(document.documentElement, { childList: true, subtree: true });
 
   window.addEventListener("scroll", () => positionPanelWrap(), true);
   window.addEventListener("resize", () => positionPanelWrap());
-  setInterval(() => positionPanelWrap(), 500);
+  // Also recreate removed controls after a SPA render or a sleeping tab resumes.
+  setInterval(scheduleButtons, 1000);
+  document.addEventListener("visibilitychange", scheduleButtons);
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message?.type !== "tubesave-yandex-resolve") return false;
+    resolveTrackUrl().then((url) => sendResponse({ url })).catch(() => sendResponse({ url: null }));
+    return true;
+  });
 
   let lastHref = location.href;
   setInterval(() => {

@@ -3,7 +3,7 @@
     let href =
       "tubesave://download?url=" +
       encodeURIComponent(url) +
-      "&auto=1&audio=" +
+      "&auto=0&audio=" +
       (audioOnly ? "1" : "0") +
       "&quality=" +
       encodeURIComponent(quality || "best");

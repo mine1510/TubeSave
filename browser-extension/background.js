@@ -30,7 +30,7 @@ function isSupportedUrl(url) {
 }
 
 function isYandexMusic(url) {
-  return /music\.yandex\./i.test(hostOf(url));
+  return /^(?:m\.)?music\.yandex\.(?:ru|com|by|kz|ua)$/i.test(hostOf(url));
 }
 
 function isYouTube(url) {
@@ -294,7 +294,7 @@ async function downloadUrl(
     let mode = "protocol";
     let launched = false;
     try {
-      const native = await sendNative(url, true, audio, q, fmt);
+      const native = await sendNative(url, false, audio, q, fmt);
       if (native && native.ok) {
         mode = "native";
         launched = true;
@@ -303,7 +303,7 @@ async function downloadUrl(
       // Host is registered only after TubeSave has been opened at least once.
     }
     if (!launched) {
-      openViaProtocol(url, true, audio, q, fmt);
+      openViaProtocol(url, false, audio, q, fmt);
     }
     return mode;
   }
@@ -341,7 +341,50 @@ async function downloadActiveTab() {
   if (!tab || !tab.url) {
     throw new Error("Нет активной вкладки");
   }
-  return downloadUrl(tab.url, { audioOnly: isYandexMusic(tab.url) });
+  let url = tab.url;
+  if (isYandexMusic(url)) {
+    const result = await chrome.tabs.sendMessage(tab.id, { type: "tubesave-yandex-resolve" }).catch(() => null);
+    url = result?.url || url;
+  }
+  return downloadUrl(url, { audioOnly: isYandexMusic(url) });
+}
+
+async function yandexCurrentTrack(sender) {
+  if (!sender.tab?.id || !isYandexMusic(sender.url || sender.tab.url || "")) return null;
+  const results = await chrome.scripting.executeScript({
+    target: { tabId: sender.tab.id, frameIds: [sender.frameId || 0] },
+    world: "MAIN",
+    func: async () => {
+      try {
+        const api = window.externalAPI || window.ymPlayerApi;
+        if (typeof api?.getCurrentTrack !== "function") return null;
+        const track = await Promise.race([
+          Promise.resolve(api.getCurrentTrack()),
+          new Promise((resolve) => setTimeout(() => resolve(null), 700)),
+        ]);
+        const item = track?.track || track;
+        const raw = String(item?.id || "").split(":");
+        const id = raw[0];
+        const album = item?.albumId || item?.album?.id || item?.albums?.[0]?.id || raw[1];
+        if (!/^\d+$/.test(id)) return null;
+        return `${location.origin}${/^\d+$/.test(String(album || "")) ? `/album/${album}` : ""}/track/${id}`;
+      } catch {
+        return null;
+      }
+    },
+  });
+  const url = results[0]?.result;
+  return typeof url === "string" && isYandexMusic(url) && yandexTrackId(url) ? url : null;
+}
+
+async function restoreYandexButtons() {
+  const entry = chrome.runtime.getManifest().content_scripts.find((item) =>
+    item.js.includes("content-yandex-music.js"));
+  if (!entry) return;
+  const tabs = await chrome.tabs.query({ url: entry.matches });
+  await Promise.allSettled(tabs.map((tab) => chrome.scripting.executeScript({
+    target: { tabId: tab.id }, files: entry.js,
+  })));
 }
 
 chrome.action.onClicked.addListener(async () => {
@@ -354,6 +397,11 @@ chrome.action.onClicked.addListener(async () => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "tubesave-yandex-current-track") {
+    yandexCurrentTrack(_sender).then((url) => sendResponse({ url }))
+      .catch(() => sendResponse({ url: null }));
+    return true;
+  }
   if (!message || message.type !== "tubesave-download") {
     return false;
   }
@@ -408,10 +456,13 @@ function newerManifest(a, b) {
   const extB = String((b && (b.extension || b.extension_version)) || "");
   const appA = String((a && (a.app || a.app_version)) || "");
   const appB = String((b && (b.app || b.app_version)) || "");
-  if (isNewer(extA, extB)) return a;
-  if (isNewer(extB, extA)) return b;
-  if (isNewer(appA, appB)) return a;
-  return b;
+  const app = isNewer(appA, appB) ? a : b;
+  const ext = isNewer(extA, extB) ? a : b;
+  return {
+    ...app,
+    extension: ext.extension || ext.extension_version || "",
+    extension_zip: ext.extension_zip || ext.extension_download_url || "",
+  };
 }
 
 async function fetchLatestReleaseManifest() {
@@ -429,7 +480,9 @@ async function fetchLatestReleaseManifest() {
   const app = assets.find((item) => item && item.name === "TubeSave-Windows.zip");
   return {
     app: tag,
-    extension: tag,
+    // A release tag is the app version; the extension version comes from update.json.
+    // Otherwise app 1.5.1 keeps reinstalling extension 1.4.x as an alleged update.
+    extension: "",
     app_zip: app && app.browser_download_url,
     extension_zip: ext && ext.browser_download_url,
   };
@@ -512,7 +565,7 @@ function sendNativeMessageUpdate() {
   });
 }
 
-async function applyUpdatesViaBridge(zipUrl) {
+async function applyUpdatesViaBridge(zipUrl, updateExtension = true) {
   const checkRes = await fetch(`${BRIDGE}/check-update`, { cache: "no-store" });
   if (checkRes.ok) {
     const check = await checkRes.json();
@@ -527,7 +580,7 @@ async function applyUpdatesViaBridge(zipUrl) {
       }
     }
   }
-  return applyExtensionUpdateViaBridge(zipUrl);
+  return updateExtension ? applyExtensionUpdateViaBridge(zipUrl) : { ok: true, update: false };
 }
 
 async function checkAndUpdateExtension() {
@@ -540,7 +593,18 @@ async function checkAndUpdateExtension() {
   ).replace(/^v/i, "");
   const remoteApp = String(remote.app || remote.app_version || "").replace(/^v/i, "");
   const needExt = Boolean(remoteExt && isNewer(remoteExt, LOCAL_EXT_VERSION));
-  const needApp = Boolean(remoteApp && isNewer(remoteApp, LOCAL_EXT_VERSION));
+  // App and extension have independent version numbers. Comparing an app release
+  // to LOCAL_EXT_VERSION caused needless reinstall/reload cycles on current builds.
+  let needApp = false;
+  if (remoteApp) {
+    try {
+      const res = await fetch(`${BRIDGE}/version`, { cache: "no-store", signal: AbortSignal.timeout(1500) });
+      const local = res.ok ? await res.json() : null;
+      needApp = Boolean(local?.app_version && isNewer(remoteApp, local.app_version));
+    } catch {
+      // A closed app checks its own app updates on the next normal launch.
+    }
+  }
   if (!needExt && !needApp) {
     return { ok: true, update: false, local: LOCAL_EXT_VERSION, remote: remoteExt };
   }
@@ -557,7 +621,8 @@ async function checkAndUpdateExtension() {
   }
 
   try {
-    await applyUpdatesViaBridge(zipUrl);
+    const applied = await applyUpdatesViaBridge(zipUrl, needExt);
+    if (applied.update === false || applied.deferred || !needExt) return applied;
     await setBadge("OK", "#1B7F4B");
     setTimeout(() => {
       try {
@@ -610,13 +675,16 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onInstalled.addListener(() => {
+  restoreYandexButtons().catch(() => {});
   scheduleUpdateChecks();
   checkAndUpdateExtension().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  restoreYandexButtons().catch(() => {});
   scheduleUpdateChecks();
   checkAndUpdateExtension().catch(() => {});
 });
 
 scheduleUpdateChecks();
+restoreYandexButtons().catch(() => {});
